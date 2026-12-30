@@ -543,7 +543,442 @@ instruction.textContent=
 'Complete each section. Select an explicit answer for each check. Use N/A only where applicable, with a reason in notes. For fuel tanks, enter initials and explain No or N/A.';
 $('formPanel').querySelector('.notice').textContent=
 'Completed inspections are saved as read-only records in the private document library. Review all readings before saving. Open a saved report to print or save as PDF.';
+// Version 11: private, account-specific inspection drafts.
+const draftShow=show, draftSubmit=saveInspection, draftAuth=showAuth;
+const draftForm=$('logForm');
+let draft=null;
+const draftBar=document.createElement('div');
+draftBar.className='gen-session';
+const draftStatus=document.createElement('p');
+draftStatus.setAttribute('role','status');
+draftStatus.style.margin='0 0 10px';
+draftBar.append(draftStatus);
+
+function draftButton(label){
+ const b=document.createElement('button');
+ b.type='button';
+ b.className='btn secondary';
+ b.textContent=label;
+ b.style.margin='0 6px 6px 0';
+ draftBar.append(b);
+ return b;
+}
+
+const draftSave=draftButton('Save Draft Now');
+const draftReload=draftButton('Reload Saved Draft');
+const draftDiscard=draftButton('Discard Draft');
+$('formPanel').insertBefore(draftBar,draftForm);
+
+function draftSay(s,text,bad=false){
+ if(draft!==s)return;
+ draftStatus.textContent=text;
+ draftStatus.style.color=bad?'#9d2424':'#1c5838';
+ draftSave.disabled=!s.loaded||s.conflict||s.submitting||s.submitted;
+ draftReload.disabled=!!s.pending||s.submitting||s.submitted||s.loading;
+ draftDiscard.disabled=!s.loaded||s.conflict||!!s.pending||s.submitting||s.submitted;
+}
+
+function draftInputs(){
+ return [...draftForm.querySelectorAll('input,select,textarea')];
+}
+
+function draftKey(el){
+ return el.id||[el.name,el.type,el.type==='radio'?el.value:el.getAttribute('aria-label')].join('|');
+}
+
+function draftCapture(){
+ return {
+ version:1,
+ fields:draftInputs().map(el=>({
+ key:draftKey(el),
+ value:el.type==='radio'||el.type==='checkbox'?el.checked:el.value
+ }))
+ };
+}
+
+function draftRestore(data){
+ const inputs=draftInputs();
+ if(data?.version!==1||!Array.isArray(data.fields)||data.fields.length!==inputs.length)
+ throw Error('Draft form version does not match.');
+
+ inputs.forEach((el,i)=>{
+ const f=data.fields[i];
+ const checked=el.type==='radio'||el.type==='checkbox';
+ if(!f||f.key!==draftKey(el)||typeof f.value!==(checked?'boolean':'string'))
+ throw Error('Draft fields do not match.');
+ if(el.tagName==='SELECT'&&![...el.options].some(o=>o.value===f.value))
+ throw Error('Draft option does not match.');
+ });
+
+ inputs.forEach((el,i)=>{
+ if(el.type==='radio'||el.type==='checkbox')
+ el.checked=data.fields[i].value;
+ else el.value=data.fields[i].value;
+ });
+
+ sections.querySelectorAll('.gen-page').forEach(page=>page.dispatchEvent(new Event('input',{bubbles:true})));
+}
+
+function draftQuery(s){
+ return db.from('inspection_drafts')
+ .select('payload,revision,updated_at')
+ .eq('user_id',s.user)
+ .eq('inspection_type',s.type)
+ .maybeSingle();
+}
+
+function draftActive(s){
+ return draft===s&&currentUser?.id===s.user;
+}
+
+function draftTime(t){
+ return new Date(t).toLocaleString();
+}
+
+async function draftLoad(s){
+ s.loading=true;
+ s.loaded=false;
+ draftForm.inert=true;
+ draftSay(s,'Checking for a saved draft...');
+
+ try{
+ const {data,error}=await draftQuery(s);
+ if(error)throw error;
+ if(!draftActive(s))return;
+
+ s.revision=data?.revision||null;
+ if(data)draftRestore(data.payload);
+
+ s.loaded=true;
+ s.loading=false;
+ s.conflict=false;
+ s.dirty=false;
+ draftForm.inert=false;
+
+ draftSay(s,data
+ ?'Draft restored. Last saved: '+draftTime(data.updated_at)
+ :'No saved draft. Changes will save automatically online.');
+ }catch(err){
+ if(!draftActive(s))return;
+ s.loading=false;
+ draftSay(s,'Unable to load draft: '+err.message+'. Use Reload Saved Draft to retry.',true);
+ }
+}
+
+function draftOpen(type){
+ if(draft)clearTimeout(draft.timer);
+ draft=null;
+ draftForm.inert=false;
+
+ draftShow(type);
+ $('previewButton').disabled=$('saveAll').disabled=false;
+
+ if(!forms[type]||!currentUser||!db)return;
+ draftInputs().forEach(el=>el.disabled=false);
+
+ const s={
+ type,
+ user:currentUser.id,
+ revision:null,
+ version:0,
+ dirty:false,
+ loaded:false,
+ loading:false,
+ conflict:false,
+ pending:null,
+ timer:null,
+ submitting:false,
+ submitted:false
+ };
+
+ draft=s;
+ draftLoad(s);
+}
+
+function draftBlocked(s){
+ return !!s&&(s.dirty||s.pending||s.submitting);
+}
+
+show=function(type){
+ if(draftBlocked(draft)){
+ $('type').value=draft.type;
+ draftSay(draft,'Unsaved changes. Wait for Draft saved, or reload or discard the draft before leaving.',true);
+ if(!draft.pending&&!draft.conflict&&!draft.submitting)
+ draftFlush(draft);
+ return;
+ }
+ draftOpen(type);
+};
+
+function draftConflict(s){
+ s.conflict=true;
+ s.dirty=true;
+ draftSay(s,'Draft changed on another device. Your edits were NOT saved. Reload Saved Draft to use the newer version.',true);
+}
+
+function draftSchedule(s){
+ clearTimeout(s.timer);
+ s.timer=setTimeout(()=>draftFlush(s),800);
+}
+
+async function draftFlush(s){
+ if(!draftActive(s)||!s.loaded||s.conflict||s.submitted)
+ return false;
+
+ if(s.pending){
+ const ok=await s.pending;
+ return ok&&(!s.dirty||await draftFlush(s));
+ }
+
+ if(!s.dirty)return true;
+
+ clearTimeout(s.timer);
+
+ const version=s.version,
+ revision=crypto.randomUUID(),
+ payload=draftCapture();
+
+ const row={
+ payload,
+ revision,
+ updated_at:new Date().toISOString()
+ };
+
+ const write=async()=>{
+ try{
+ const response=s.revision
+ ?await db.from('inspection_drafts')
+ .update(row)
+ .eq('user_id',s.user)
+ .eq('inspection_type',s.type)
+ .eq('revision',s.revision)
+ .select('revision,updated_at')
+ .maybeSingle()
+ :await db.from('inspection_drafts')
+ .insert({...row,user_id:s.user,inspection_type:s.type})
+ .select('revision,updated_at')
+ .single();
+
+ if(!draftActive(s))return false;
+
+ if(response.error?.code==='23505'||(!response.error&&!response.data)){
+ draftConflict(s);
+ return false;
+ }
+
+ if(response.error)throw response.error;
+
+ s.revision=response.data.revision;
+ s.dirty=s.version!==version;
+
+ draftSay(s,s.dirty
+ ?'More changes waiting to save...'
+ :'Draft saved: '+draftTime(response.data.updated_at));
+
+ return true;
+
+ }catch(err){
+ if(draftActive(s))
+ draftSay(s,'Draft NOT saved: '+err.message+'. Use Save Draft Now to retry.',true);
+ return false;
+ }
+ };
+
+ s.pending=write();
+ draftSay(s,'Saving draft...');
+
+ const ok=await s.pending;
+ s.pending=null;
+
+ if(draftActive(s)){
+ draftReload.disabled=s.submitting||s.submitted||s.loading;
+ draftDiscard.disabled=!s.loaded||s.conflict||s.submitting||s.submitted;
+
+ if(ok&&s.dirty&&!s.submitting)
+ draftSchedule(s);
+ }
+
+ return ok;
+}
+
+function draftEdited(){
+ const s=draft;
+ if(!s||!s.loaded||s.submitted||s.submitting)return;
+
+ s.version++;
+ s.dirty=true;
+
+ if(s.conflict)return;
+
+ draftSay(s,'Unsaved changes...');
+ draftSchedule(s);
+}
+
+draftForm.addEventListener('input',draftEdited);
+draftForm.addEventListener('change',draftEdited);
+
+draftSave.onclick=()=>{
+ const s=draft;
+ if(!s||s.submitting)return;
+
+ if(!s.revision){
+ s.version++;
+ s.dirty=true;
+ }
+ draftFlush(s);
+};
+
+draftReload.onclick=()=>{
+ const s=draft;
+ if(!s||s.pending||s.submitting)return;
+
+ if(s.dirty&&!confirm('Discard unsaved edits and reload the saved draft?'))
+ return;
+
+ draftOpen(s.type);
+};
+
+async function draftRemove(s){
+ if(!s.revision)return;
+
+ const {data,error}=await db.from('inspection_drafts')
+ .delete()
+ .eq('user_id',s.user)
+ .eq('inspection_type',s.type)
+ .eq('revision',s.revision)
+ .select('revision')
+ .maybeSingle();
+
+ if(error)throw error;
+ if(!data)throw Error('Draft changed or was removed on another device.');
+
+ s.revision=null;
+}
+
+draftDiscard.onclick=async()=>{
+ const s=draft;
+
+ if(!s||!s.loaded||s.pending||s.submitting||s.conflict)return;
+ if(!confirm('Discard this unfinished inspection draft?'))return;
+
+ clearTimeout(s.timer);
+ s.submitting=true;
+ draftForm.inert=true;
+
+ draftSay(s,'Discarding draft...');
+
+ try{
+ await draftRemove(s);
+ if(draftActive(s))draftOpen(s.type);
+
+ }catch(err){
+ if(draftActive(s)){
+ s.submitting=false;
+ draftForm.inert=false;
+ draftSay(s,'Draft not discarded: '+err.message,true);
+ }
+ }
+};
+
+saveInspection=async function(){
+ const s=draft;
+
+ if(!s||!s.loaded||s.submitting||s.submitted||s.conflict)return;
+
+ s.submitting=true;
+ clearTimeout(s.timer);
+ draftForm.inert=true;
+
+ try{
+ s.version++;
+ s.dirty=true;
+
+ while(s.dirty){
+ if(!await draftFlush(s))return;
+ }
+
+ const {data,error}=await draftQuery(s);
+
+ if(error)throw error;
+ if(!draftActive(s))return;
+
+ if(!data||data.revision!==s.revision){
+ draftConflict(s);
+ return;
+ }
+
+ msg('message','');
+ await draftSubmit();
+
+ if(!draftActive(s))return;
+ if(!$('message').textContent.startsWith('Saved successfully:'))
+ return;
+
+ s.submitted=true;
+
+ try{
+ await draftRemove(s);
+ draftSay(s,'Inspection saved. Draft removed.');
+
+ }catch(err){
+ draftSay(s,'Inspection saved, but draft cleanup failed: '+err.message+'. Do not submit this report again.',true);
+ }
+
+ }catch(err){
+ if(draftActive(s))
+ draftSay(s,'Could not submit: '+err.message,true);
+
+ }finally{
+ if(draftActive(s)){
+ s.submitting=false;
+ draftForm.inert=false;
+
+ draftSave.disabled=s.submitted||s.conflict||!s.loaded;
+ draftReload.disabled=s.submitted;
+ draftDiscard.disabled=s.submitted||s.conflict||!s.loaded;
+
+ if(s.submitted){
+ draftInputs().forEach(el=>el.disabled=true);
+ $('previewButton').disabled=$('saveAll').disabled=true;
+ }
+ }
+ }
+};
+
+showAuth=function(user){
+ if(draft&&(!user||user.id!==draft.user)){
+ clearTimeout(draft.timer);
+ draft=null;
+ draftForm.inert=false;
+ }
+ draftAuth(user);
+};
+
+document.addEventListener('click',e=>{
+ if(!e.target.closest('#signOut,#libraryNav'))return;
+ if(!draftBlocked(draft))return;
+
+ e.preventDefault();
+ e.stopImmediatePropagation();
+
+ draftSay(draft,'Wait for Draft saved before leaving this inspection.',true);
+
+ if(!draft.pending&&!draft.conflict&&!draft.submitting)
+ draftFlush(draft);
+},true);
+
+window.addEventListener('beforeunload',e=>{
+ if(draftBlocked(draft)){
+ e.preventDefault();
+ e.returnValue='';
+ }
+});
+
+document.querySelector('footer').textContent=
+'FIS Jacksonville • Building Operations • Prototype v11';
+
 })();
+
 
 
 </script></body></html>
