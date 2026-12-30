@@ -171,7 +171,7 @@ return;
 }
 if(input.dataset.reading&&
 value.toUpperCase()!=='N/A'&&
-!/^[+-]?(?:\d+(?:.\d)?|.\d+)$/.test(value)){
+!/^[+-]?(?:[0-9]+(?:[.][0-9]+)?|[.][0-9]+)$/.test(value)){
 reject(page,detail,input,label+' (enter a number or N/A)');
 return;
 }
