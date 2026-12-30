@@ -34,6 +34,517 @@ const url=URL.createObjectURL(new Blob([data],{type:mime}));
 if(download){const a=document.createElement('a');a.href=url;a.download=doc.name;a.click();setTimeout(()=>URL.revokeObjectURL(url),60000)}else{const tab=window.open('','_blank');if(!tab){URL.revokeObjectURL(url);return msg('libraryMessage','Allow pop-ups to view documents.',true)}tab.location.href=url;setTimeout(()=>URL.revokeObjectURL(url),60000)}}catch(err){msg('libraryMessage','Could not open document: '+err.message,true)}}
 ['docSearch','dateFrom','dateTo'].forEach(id=>$(id).addEventListener('input',renderDocs));$('refreshDocs').addEventListener('click',loadDocs);
 if(db){db.auth.onAuthStateChange((event,session)=>{if(event==='PASSWORD_RECOVERY'||(event==='SIGNED_IN'&&inviteLink)){showAuth(null);setMode('set');msg('authMessage','Enter a new password for your invited account.');return}if(event==='SIGNED_IN'&&authMode==='set')return;showAuth(session?.user||null)});db.auth.getSession().then(({data})=>{if(authMode!=='set'&&inviteLink){showAuth(null);setMode('set')}else if(authMode!=='set')showAuth(data.session?.user||null)})}else msg('authMessage','Setup required: add your Supabase project URL and publishable key to CONFIG in index.html.',true);
+// Version 10: inspection validation, document names and printable reports.
+const originalField=field;
+field=function(f,i){
+const check=f.type==='checkbox';
+const number=f.type==='number';
+const box=originalField(
+check?choice(f.label,['','Yes','No','N/A']):
+number?T(f.label):f,i
+);
+if(number){
+const input=box.querySelector('input');
+input.dataset.reading='true';
+input.placeholder='Enter reading or N/A';
+}
+return box;
+};
+const originalShow=show;
+show=function(type){
+$('notes').value='';
+return originalShow(type);
+};
+const optionalField=/^ATS Designation [1-7]$/;
+function v10Date(day,long=false){
+if(!/^\d{4}-\d{2}-\d{2}$/.test(day||''))return day||'';
+const [y,m,d]=day.split('-');
+return long
+?new Date(day+'T12:00:00').toLocaleDateString('en-US',{
+month:'long',
+day:'numeric',
+year:'numeric'
+})
+:m+'/'+d+'/'+y;
+}
+function v10Doc(d){
+const name=d.name.replace(/^\d{4}-\d{2}-\d{2}_[a-f0-9-]{36}_/i,'');
+const match=d.path.startsWith('inspections/')&&name.match(/^(.+)_(\d{4}-\d{2}-\d{2}).json$/i);
+if(match){
+const label=({
+startup:'Daily Building Startup',
+generator:'Monthly Generator Test',
+fuel:'Fuel Tank Inspection'
+})[match[1]]||match[1].replace(/_/g,' ');
+return {
+title:label+' '+v10Date(match[2]),
+day:match[2],
+inspection:true
+};
+}
+return {
+title:name,
+day:(d.created_at||d.updated_at||'').slice(0,10),
+inspection:false
+};
+}
+let savingV10=false;
+saveInspection=async function(){
+if(savingV10)return;
+if(!db||!currentUser)
+return msg('message','Please sign in to save.',true);
+const type=$('type').value;
+if(!forms[type])
+return msg('message','Select an inspection.',true);
+const shared=[...common.querySelectorAll('.field')].map(b=>({
+label:b.querySelector('label').textContent,
+value:b.querySelector('input,select').value.trim()
+}));
+if(shared.some(x=>!x.value))
+return msg('message','Complete all inspection information, including date and time.',true);
+const pages=type==='generator'
+?[...sections.querySelectorAll('.gen-page')]
+:[sections];
+if(type==='generator'&&pages.length!==3)
+return msg('message','All three generator forms are required.',true);
+const formsData=[];
+const notes=$('notes').value.trim();
+function reject(page,detail,input,label){
+if(type==='generator')
+sections.querySelectorAll('.gen-tab')[[...pages].indexOf(page)]?.click();
+detail.open=true;
+msg('message',
+'Complete '+(type==='generator'
+?page.getAttribute('aria-label')+' — ':'')+label+'.',true
+);
+if(input){
+input.focus();
+input.scrollIntoView({block:'center'});
+}
+}
+for(const [i,page] of pages.entries()){
+const entries=[];
+for(const detail of page.querySelectorAll('details')){
+const fields=[];
+for(const box of [...detail.querySelectorAll('.field,.check,.ast-row')]
+.filter(b=>!b.closest('.ast-row')||b.classList.contains('ast-row'))){
+if(box.classList.contains('ast-row')){
+const label=box.querySelector('legend').textContent;
+const answer=box.querySelector('input:checked')?.value||'';
+const [initials,comments]=box.querySelectorAll('input[type=text]');
+if(!answer||!initials.value.trim()||
+((answer==='No'||answer==='N/A')&&!comments.value.trim())){
+reject(
+page,
+detail,
+!answer?box.querySelector('input'):
+!initials.value.trim()?initials:comments,
+label+' (answer, initials and reason for No/N/A)'
+);
+return;
+}
+fields.push({
+label,
+answer,
+initials:initials.value.trim(),
+comments:comments.value.trim()
+});
+continue;
+}
+const label=box.querySelector('label').textContent;
+const input=box.querySelector('input,select,textarea');
+const value=input.value.trim();
+const conditional=
+label==='Other Scheduled Run Details'||
+label==='Other Start Details';
+const controlling=
+label==='Other Scheduled Run Details'
+?'Scheduled Run':'Method of Start';
+const needsDetail=conditional&&fields.some(
+x=>x.label===controlling&&x.value==='Other'
+);
+const optional=
+optionalField.test(label)||(conditional&&!needsDetail);
+if(!value&&!optional){
+reject(page,detail,input,label);
+return;
+}
+if(input.dataset.reading&&
+value.toUpperCase()!=='N/A'&&
+!/^[+-]?(?:\d+(?:.\d)?|.\d+)$/.test(value)){
+reject(page,detail,input,label+' (enter a number or N/A)');
+return;
+}
+if(value.toUpperCase()==='N/A'&&!notes){
+reject(page,detail,input,label+' (explain N/A in Comments / Notes)');
+return;
+}
+if(input.dataset.reading&&
+input.value.toUpperCase()!=='N/A'&&
+Number(value)<0&&
+!/Temperature/i.test(label)){
+reject(page,detail,input,label+' (enter a nonnegative reading or N/A)');
+return;
+}
+fields.push({
+label,
+value:value.toUpperCase()==='N/A'?'N/A':value
+});
+}
+entries.push({
+title:detail.querySelector('summary').textContent,
+fields
+});
+}
+formsData.push({
+generator:type==='generator'?'Generator #'+(i+1):null,
+sections:entries
+});
+}
+const date=shared.find(x=>x.label==='Date').value;
+const engineer=shared.find(x=>x.label==='Engineer / Technician Name').value;
+const payload={
+schemaVersion:10,
+type:forms[type][0],
+date,
+engineer,
+submittedBy:currentUser.id,
+submittedAt:new Date().toISOString(),
+shared,
+forms:formsData,
+notes
+};
+const path=uniquePath(
+'inspections',
+payload.type+'_'+date+'.json'
+);
+savingV10=true;
+$('previewButton').disabled=$('saveAll').disabled=true;
+try{
+const {error}=await db.storage.from(CONFIG.bucket).upload(
+path,
+new Blob(
+[JSON.stringify(payload,null,2)],
+{type:'application/json'}
+),
+{
+contentType:'application/json',
+upsert:false
+}
+);
+if(error)throw error;
+msg('message',
+'Saved successfully: '+payload.type+' '+v10Date(date)+
+'. Each save creates a new record.'
+);
+}catch(err){
+msg('message','Save failed: '+err.message,true);
+}finally{
+savingV10=false;
+$('previewButton').disabled=$('saveAll').disabled=false;
+}
+};
+const oldRender=renderDocs;
+renderDocs=function(){
+const q=$('docSearch').value.toLowerCase()
+.replace(/,/g,' ').trim().split(/\s+/).filter(Boolean);
+const from=$('dateFrom').value;
+const to=$('dateTo').value;
+const docs=allDocs.filter(d=>{
+const x=v10Doc(d);
+const hay=(
+x.title+' '+x.day+' '+v10Date(x.day,true)
+).toLowerCase().replace(/,/g,' ');
+return q.every(word=>hay.includes(word))&&
+(!from||x.day>=from)&&
+(!to||x.day<=to);
+}).sort((a,b)=>
+v10Doc(b).day.localeCompare(v10Doc(a).day)||
+(b.created_at||'').localeCompare(a.created_at||'')
+);
+const box=$('documentResults');
+box.replaceChildren();
+if(!docs.length){
+box.textContent='No matching documents.';
+return;
+}
+for(const d of docs.slice(0,500)){
+const x=v10Doc(d);
+const row=document.createElement('div');
+const info=document.createElement('div');
+row.className='library-row';
+const title=document.createElement('strong');
+const meta=document.createElement('small');
+title.textContent=x.title;
+meta.textContent=d.created_at
+?'Saved: '+new Date(d.created_at).toLocaleString('en-US')
+:'';
+info.append(title,meta);
+const actions=document.createElement('div');
+for(const [label,download] of [
+['View',false],
+[x.inspection?'Download JSON':'Download',true]
+]){
+const b=document.createElement('button');
+b.type='button';
+b.className='btn secondary';
+b.textContent=label;
+b.addEventListener('click',()=>openDoc(d,download));
+actions.append(b,document.createTextNode(' '));
+}
+row.append(info,actions);
+box.append(row);
+}
+if(docs.length>500)
+box.append('Showing first 500 results. Narrow your search.');
+};
+for(const id of ['docSearch','dateFrom','dateTo']){
+$(id).removeEventListener('input',oldRender);
+$(id).addEventListener('input',renderDocs);
+}
+const report=document.createElement('dialog');
+report.id='reportV10';
+report.setAttribute('aria-label','Document report');
+document.body.append(report);
+const reportStyle=document.createElement('style');
+reportStyle.textContent=`
+#reportV10{
+border:1px solid #c9d8ce;
+border-radius:12px;
+width:min(900px,96vw);
+max-height:92vh;
+padding:24px;
+color:#193b2c;
+background:white
+}
+#reportV10::backdrop{
+background:#0008
+}
+#reportV10 h2{
+margin-top:12px
+}
+#reportV10 h3{
+background:#e7f1ea;
+padding:9px;
+break-after:avoid
+}
+#reportV10 table{
+width:100%;
+border-collapse:collapse;
+margin-bottom:18px;
+table-layout:fixed
+}
+#reportV10 td{
+padding:8px;
+border-bottom:1px solid #dce7df;
+vertical-align:top;
+overflow-wrap:anywhere;
+white-space:pre-wrap
+}
+#reportV10 td:first-child{
+width:55%;
+font-weight:bold
+}
+#reportV10 p{
+white-space:pre-wrap;
+overflow-wrap:anywhere
+}
+#reportV10 tr{
+break-inside:avoid
+}
+#reportV10 .reportActions{
+display:flex;
+justify-content:space-between;
+gap:10px
+}
+@media print{
+body:has(#reportV10[open])>:not(#reportV10){
+display:none!important
+}
+#reportV10[open]{
+position:static!important;
+display:block!important;
+width:100%;
+max-width:none;
+max-height:none;
+overflow:visible;
+margin:0;
+border:0;
+padding:0
+}
+#reportV10::backdrop{
+background:none
+}
+#reportV10 .reportActions{
+display:none!important
+}
+}
+`;
+document.head.append(reportStyle);
+let reportTitle=document.title;
+report.addEventListener('close',()=>{
+report.replaceChildren();
+document.title=reportTitle;
+});
+function v10Text(parent,tag,value){
+const el=document.createElement(tag);
+el.textContent=value??'';
+parent.append(el);
+return el;
+}
+function v10Report(data,doc){
+if(!Array.isArray(data.forms)||!Array.isArray(data.shared))
+throw Error('Invalid inspection record.');
+report.replaceChildren();
+const actions=v10Text(report,'div','');
+actions.className='reportActions';
+const print=v10Text(actions,'button','Print / Save PDF');
+print.className='btn';
+print.onclick=()=>window.print();
+const close=v10Text(actions,'button','Close');
+close.className='btn secondary';
+close.onclick=()=>report.close();
+v10Text(report,'p','FIS Jacksonville | CBRE Building Operations');
+v10Text(
+report,
+'h2',
+data.type+' — '+v10Date(data.date)
+);
+if(data.schemaVersion!==10)
+v10Text(report,'p',
+'Legacy record: a recorded No may represent an unchecked box. Verify before relying on this report. Blank fields were not recorded.'
+);
+function table(fields){
+const t=v10Text(report,'table','');
+for(const f of fields){
+const tr=t.insertRow();
+v10Text(tr,'td',f.label);
+const answer=f.answer!==undefined?f.answer:f.value;
+const content=(
+answer===''||answer==null
+?'Not recorded'
+:String(answer)
+)+
+(f.initials?' | Initials: '+f.initials:'')+
+(f.comments?' | Comments: '+f.comments:'');
+v10Text(tr,'td',content);
+}
+}
+table(data.shared);
+for(const form of data.forms){
+if(form.generator)
+v10Text(report,'h2',form.generator);
+for(const section of form.sections){
+v10Text(report,'h3',section.title);
+table(section.fields);
+}
+}
+v10Text(report,'h3','Comments / Notes');
+v10Text(report,'p',data.notes||'None recorded');
+v10Text(
+report,
+'p',
+'Submitted: '+(
+data.submittedAt
+?new Date(data.submittedAt).toLocaleString('en-US')
+:'Not recorded'
+)
+);
+reportTitle=document.title;
+document.title=v10Doc(doc).title.replaceAll('/','-');
+report.showModal();
+}
+openDoc=async function(doc,download){
+if(!db||!currentUser)return;
+const user=currentUser.id;
+const x=v10Doc(doc);
+let tab=null;
+if(!download&&!x.inspection&&/.(pdf|txt|csv|json)$/i.test(doc.name)){
+tab=window.open('','_blank');
+if(!tab)
+return msg('libraryMessage','Allow pop-ups to view this document.',true);
+tab.opener=null;
+}
+try{
+const {data,error}=await db.storage.from(CONFIG.bucket).download(doc.path);
+if(error)throw error;
+if(currentUser?.id!==user){
+tab?.close();
+return;
+}
+if(x.inspection&&!download){
+const record=JSON.parse(await data.text());
+if(currentUser?.id===user)
+v10Report(record,doc);
+return;
+}
+if(!currentUser||currentUser.id!==user){
+tab?.close();
+return;
+}
+const mime=tab
+?(/\ .pdf$/i.test(doc.name)
+?'application/pdf'
+:'text/plain;charset=utf-8')
+:'application/octet-stream';
+const url=URL.createObjectURL(
+new Blob([data],{
+type:tab
+?(/.pdf$/i.test(doc.name)
+?'application/pdf'
+:'text/plain;charset=utf-8')
+:mime
+})
+);
+if(tab){
+tab.location.href=url;
+}else{
+const a=document.createElement('a');
+a.href=url;
+a.download=x.title.replaceAll('/','-')+
+(x.inspection?'.json':'');
+a.click();
+}
+setTimeout(()=>URL.revokeObjectURL(url),60000);
+}catch(err){
+tab?.close();
+msg('libraryMessage','Could not open document: '+err.message,true);
+}
+};
+const oldAuth=showAuth;
+showAuth=function(user){
+if(user&&currentUser?.id===user.id){
+currentUser=user;
+return;
+}
+if(!user){
+if(report.open)report.close();
+report.replaceChildren();
+allDocs=[];
+$('documentResults').replaceChildren();
+$('uploadForm').reset();
+if(currentUser){
+show('');
+common.replaceChildren();
+sections.replaceChildren();
+$('notes').value='';
+}
+}
+oldAuth(user);
+};
+document.querySelector('footer').textContent=
+'FIS Jacksonville • Building Operations • Prototype v10';
+const coming=[...document.querySelectorAll('#inspectionMain>section')]
+.find(s=>s.querySelector('h2')?.textContent==='Coming Next');
+if(coming)coming.remove();
+$('docSearch').placeholder='Inspection type or date';
+const instruction=$('formPanel').querySelector('.muted');
+instruction.textContent=
+'Complete each section. Select an explicit answer for each check. Use N/A only where applicable, with a reason in notes. For fuel tanks, enter initials and explain No or N/A.';
+$('formPanel').querySelector('.notice').textContent=
+'Completed inspections are saved as read-only records in the private document library. Review all readings before saving. Open a saved report to print or save as PDF.';
 })();
+
+
 </script></body></html>
 
