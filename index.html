@@ -1035,7 +1035,156 @@ window.addEventListener('beforeunload',e=>{
 document.querySelector('footer').textContent=
 'FIS Jacksonville • Building Operations • Prototype v11';
 
+// Version 12: signed-in password change.
+const changePasswordButton=document.createElement('button');
+changePasswordButton.type='button';
+changePasswordButton.className='btn secondary';
+changePasswordButton.textContent='Change Password';
+$('signOut').before(changePasswordButton);
+
+const passwordDialog=document.createElement('dialog');
+passwordDialog.setAttribute('aria-labelledby','changePasswordTitle');
+passwordDialog.style.cssText='width:min(460px,92vw);border:1px solid #c9d8ce;border-radius:12px;padding:24px;color:#193b2c;background:white';
+
+passwordDialog.innerHTML=`
+<h2 id="changePasswordTitle">Change Password</h2>
+<form id="changePasswordForm">
+ <label for="changeCurrent">Current password</label>
+ <input id="changeCurrent" type="password" autocomplete="current-password" required>
+
+ <label for="changeNew">New password (at least 12 characters)</label>
+ <input id="changeNew" type="password" autocomplete="new-password" minlength="12" required>
+
+ <label for="changeConfirm">Confirm new password</label>
+ <input id="changeConfirm" type="password" autocomplete="new-password" minlength="12" required>
+
+ <p id="changePasswordMessage" role="status" aria-live="polite"></p>
+
+ <button id="changePasswordSave" class="btn" type="submit">Update Password</button>
+ <button id="changePasswordCancel" class="btn secondary" type="button">Cancel</button>
+</form>`;
+
+document.body.append(passwordDialog);
+
+let passwordOwner=null,passwordBusy=false;
+const passwordForm=$('changePasswordForm');
+
+changePasswordButton.onclick=()=>{
+ if(!db||!currentUser||passwordBusy)return;
+
+ if(draftBlocked(draft)){
+ alert('Wait for Draft saved, or resolve the draft before changing your password.');
+ return;
+ }
+
+ passwordOwner=currentUser.id;
+ passwordForm.reset();
+ msg('changePasswordMessage','');
+ $('changePasswordSave').disabled=false;
+ passwordDialog.showModal();
+};
+
+$('changePasswordCancel').onclick=()=>{
+ if(!passwordBusy)passwordDialog.close();
+};
+
+passwordDialog.addEventListener('cancel',e=>{
+ if(passwordBusy)e.preventDefault();
+});
+
+passwordDialog.addEventListener('close',()=>{
+ passwordOwner=null;
+ passwordForm.reset();
+ msg('changePasswordMessage','');
+});
+
+const beforePasswordAuth=showAuth;
+
+showAuth=function(user){
+ if(passwordDialog.open&&(!user||user.id!==passwordOwner))
+ passwordDialog.close();
+
+ beforePasswordAuth(user);
+};
+
+passwordForm.addEventListener('submit',async e=>{
+ e.preventDefault();
+
+ if(passwordBusy||!db||!currentUser||
+ currentUser.id!==passwordOwner)return;
+
+ if(draftBlocked(draft)){
+ msg('changePasswordMessage','Wait for Draft saved before continuing.',true);
+ return;
+ }
+
+ const owner=passwordOwner,email=currentUser.email;
+ const old=$('changeCurrent').value;
+ const next=$('changeNew').value;
+
+ if(next.length<12||next!==$('changeConfirm').value||next===old){
+ msg('changePasswordMessage','Use a different password of at least 12 characters and confirm it correctly.',true);
+ return;
+ }
+
+ passwordBusy=true;
+ $('changePasswordSave').disabled=true;
+ $('changePasswordCancel').disabled=true;
+ msg('changePasswordMessage','Verifying your current password...');
+
+ let changed=false;
+
+ try{
+ const signIn=await db.auth.signInWithPassword({email,password:old});
+
+ if(signIn.error)throw signIn.error;
+
+ if(signIn.data.user?.id!==owner||currentUser?.id!==owner||
+ passwordOwner!==owner||!passwordDialog.open)
+ throw new Error('Account changed. Sign in again and retry.');
+
+ const result=await db.auth.updateUser({
+ password:next,current_password:old
+ });
+
+ if(result.error)throw result.error;
+
+ changed=true;
+ passwordForm.reset();
+
+ if(currentUser?.id===owner){
+ const logout=await db.auth.signOut();
+ if(logout.error)throw logout.error;
+ }
+
+ if(!currentUser||currentUser.id===owner){
+ if(passwordDialog.open)passwordDialog.close();
+ showAuth(null);
+ setMode('login');
+ msg('authMessage','Password changed successfully. Sign in with your new password.');
+ }
+
+ }catch(err){
+ if(passwordDialog.open){
+ msg('changePasswordMessage',changed
+ ?'Password updated, but automatic sign-out failed. Close this window, sign out and sign in with your new password.'
+ :err.message||'Password change failed. Please try again.',true);
+ }
+
+ }finally{
+ passwordBusy=false;
+ $('changePasswordCancel').disabled=false;
+ $('changePasswordSave').disabled=changed;
+ $('changeCurrent').value='';
+ if(changed)passwordForm.reset();
+ }
+});
+
+document.querySelector('footer').textContent=
+'FIS Jacksonville • Building Operations • Prototype v12';
+
 })();
+
 
 
 
