@@ -246,58 +246,116 @@ $('previewButton').disabled=$('saveAll').disabled=false;
 };
 const oldRender=renderDocs;
 renderDocs=function(){
-const q=$('docSearch').value.toLowerCase()
-.replace(/,/g,' ').trim().split(/\s+/).filter(Boolean);
-const from=$('dateFrom').value;
-const to=$('dateTo').value;
-const docs=allDocs.filter(d=>{
-const x=v10Doc(d);
-const hay=(
-x.title+' '+x.day+' '+v10Date(x.day,true)
-).toLowerCase().replace(/,/g,' ');
-return q.every(word=>hay.includes(word))&&
-(!from||x.day>=from)&&
-(!to||x.day<=to);
-}).sort((a,b)=>
-v10Doc(b).day.localeCompare(v10Doc(a).day)||
-(b.created_at||'').localeCompare(a.created_at||'')
-);
-const box=$('documentResults');
-box.replaceChildren();
-if(!docs.length){
-box.textContent='No matching documents.';
-return;
-}
-for(const d of docs.slice(0,500)){
-const x=v10Doc(d);
-const row=document.createElement('div');
-const info=document.createElement('div');
-row.className='library-row';
-const title=document.createElement('strong');
-const meta=document.createElement('small');
-title.textContent=x.title;
-meta.textContent=d.created_at
-?'Saved: '+new Date(d.created_at).toLocaleString('en-US')
-:'';
-info.append(title,meta);
-const actions=document.createElement('div');
-for(const [label,download] of [
-['View',false],
-[x.inspection?'Download JSON':'Download',true]
-]){
-const b=document.createElement('button');
-b.type='button';
-b.className='btn secondary';
-b.textContent=label;
-b.addEventListener('click',()=>openDoc(d,download));
-actions.append(b,document.createTextNode(' '));
-}
-row.append(info,actions);
-box.append(row);
-}
-if(docs.length>500)
-box.append('Showing first 500 results. Narrow your search.');
+ const q=$('docSearch').value.toLowerCase()
+ .replace(/,/g,' ').trim().split(/\s+/).filter(Boolean);
+ const from=$('dateFrom').value;
+ const to=$('dateTo').value;
+ const docs=allDocs.filter(d=>{
+ const x=v10Doc(d);
+ const hay=(x.title+' '+x.day+' '+v10Date(x.day,true))
+ .toLowerCase().replace(/,/g,' ');
+ return q.every(word=>hay.includes(word))&&
+ (!from||x.day>=from)&&(!to||x.day<=to);
+ }).sort((a,b)=>
+ v10Doc(b).day.localeCompare(v10Doc(a).day)||
+ (b.created_at||'').localeCompare(a.created_at||'')
+ );
+
+ const box=$('documentResults');
+ const opened=new Set(
+ [...box.querySelectorAll('details[data-library-folder][open]')]
+ .map(el=>el.dataset.libraryFolder)
+ );
+ box.replaceChildren();
+
+ const groups=new Map([
+ ['Daily Building Startup',[]],
+ ['Monthly Generator Test',[]],
+ ['Fuel Tank Inspection',[]]
+ ]);
+
+ const other=[];
+
+ for(const d of docs){
+ const x=v10Doc(d);
+ const key=x.inspection&&[...groups.keys()]
+ .find(name=>x.title.startsWith(name+' '));
+ if(key)groups.get(key).push(d);
+ else other.push(d);
+ }
+
+ function addRow(parent,d){
+ const x=v10Doc(d);
+ const row=document.createElement('div');
+ row.className='library-row';
+
+ const info=document.createElement('div');
+ const title=document.createElement('strong');
+ const meta=document.createElement('small');
+
+ title.textContent=x.title;
+ meta.textContent=d.created_at
+ ?'Saved: '+new Date(d.created_at).toLocaleString('en-US')
+ :'';
+
+ info.append(title,meta);
+
+ const actions=document.createElement('div');
+
+ for(const [label,download] of [
+ ['View',false],
+ [x.inspection?'Download JSON':'Download',true]
+ ]){
+ const b=document.createElement('button');
+ b.type='button';
+ b.className='btn secondary';
+ b.textContent=label;
+ b.addEventListener('click',()=>openDoc(d,download));
+ actions.append(b,document.createTextNode(' '));
+ }
+
+ row.append(info,actions);
+ parent.append(row);
+ }
+
+ for(const [name,items] of groups){
+ const folder=document.createElement('details');
+ folder.dataset.libraryFolder=name;
+ folder.open=opened.has(name)||
+ (!!(q.length||from||to)&&items.length>0);
+
+ const summary=document.createElement('summary');
+ summary.textContent='📁 '+name+' ('+items.length+')';
+
+ const inside=document.createElement('div');
+ inside.className='inside';
+
+ if(!items.length)
+ inside.textContent='No matching inspections.';
+
+ for(const d of items.slice(0,500))
+ addRow(inside,d);
+
+ if(items.length>500)
+ inside.append('Showing first 500 reports. Narrow your search.');
+
+ folder.append(summary,inside);
+ box.append(folder);
+ }
+
+ if(other.length){
+ const heading=document.createElement('h3');
+ heading.textContent='Other documents';
+ box.append(heading);
+
+ for(const d of other.slice(0,500))
+ addRow(box,d);
+
+ if(other.length>500)
+ box.append('Showing first 500 other documents. Narrow your search.');
+ }
 };
+
 for(const id of ['docSearch','dateFrom','dateTo']){
 $(id).removeEventListener('input',oldRender);
 $(id).addEventListener('input',renderDocs);
